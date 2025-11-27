@@ -210,16 +210,16 @@ import { message } from 'ant-design-vue'
 import { generateTripPlan } from '@/services/api'
 import type { TripFormData } from '@/types'
 import type { Dayjs } from 'dayjs'
-
+import dayjs from 'dayjs'
 const router = useRouter()
 const loading = ref(false)
 const loadingProgress = ref(0)
 const loadingStatus = ref('')
 
 const formData = reactive<TripFormData & { start_date: Dayjs | null; end_date: Dayjs | null }>({
-  city: '',
-  start_date: null,
-  end_date: null,
+  city: '上海',
+  start_date: dayjs('2025-12-01','YYYY-MM-DD'),
+  end_date: dayjs('2025-12-01','YYYY-MM-DD'),
   travel_days: 1,
   transportation: '公共交通',
   accommodation: '经济型酒店',

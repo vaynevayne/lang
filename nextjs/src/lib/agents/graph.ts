@@ -7,6 +7,69 @@ import { PLANNER_PROMPT, ATTRACTION_PROMPT, WEATHER_PROMPT, HOTEL_PROMPT } from 
 import { StateGraph, Annotation, START, END } from "@langchain/langgraph";
 import { createAgent, providerStrategy, toolStrategy } from "langchain";
 import { z } from "zod";
+import { styleText } from "node:util";
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+import { ChatDeepSeek } from "@langchain/deepseek";
+
+const __logFile = join(process.cwd(), "trip_planner.log");
+function writeLocalLog(tag: string, payload: any) {
+  const ts = new Date().toISOString();
+  let body = "";
+  try {
+    body = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+  } catch {
+    body = String(payload);
+  }
+  const line = `[${ts}] ${tag}\n${body}\n`;
+  try {
+    appendFileSync(__logFile, line);
+  } catch {}
+}
+
+function tryExtractPlan(result: any): TripPlan | null {
+  try {
+    const sr = (result && typeof result === "object" && !Array.isArray(result)) ? result.structuredResponse : undefined;
+    if (sr && typeof sr === "object") return sr as TripPlan;
+
+    const msgs = Array.isArray(result) ? result : result?.messages;
+    const last = Array.isArray(msgs) ? msgs[msgs.length - 1] : null;
+    let text = "";
+    if (last) {
+      const c = last.content;
+      if (Array.isArray(c)) {
+        text = c.map((p: any) => (typeof p === "string" ? p : p?.text || "")).join("");
+      } else {
+        text = typeof c === "string" ? c : "";
+      }
+    }
+    const parsed = text ? JSON.parse(text) : null;
+    return parsed as TripPlan;
+  } catch {
+    return null;
+  }
+}
+
+function extractJsonFromText(text: string): any | null {
+  let start = -1;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '{') {
+      if (start === -1) start = i;
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0 && start !== -1) {
+        const slice = text.slice(start, i + 1);
+        try {
+          return JSON.parse(slice);
+        } catch {}
+      }
+    }
+  }
+  return null;
+}
 
 // 定义State类型
 interface State {
@@ -39,7 +102,8 @@ function ensureBudget(plan: TripPlan): TripPlan {
     dinner: 80,
     snack: 20
   };
-
+  console.log('ensureBudget', plan);
+  
   for (const day of plan.days) {
     for (const a of day.attractions) {
       totalAttractions += Number(a.ticket_price ?? 60);
@@ -127,19 +191,32 @@ const TripPlanSchema = z.object({
   budget: BudgetSchema
 });
 
- 
+// -------- LangGraph 状态定义 & 图结构（供 langgraph dev / LangSmith 复用） --------
+const StateSchema = Annotation.Root({
+  request: Annotation<TripRequest>({ value: (x, y) => y }),
+  attractions: Annotation<Attraction[]>({ value: (x, y) => y, default: () => [] }),
+  weather: Annotation<WeatherInfo[]>({ value: (x, y) => y, default: () => [] }),
+  hotels: Annotation<Hotel[]>({ value: (x, y) => y, default: () => [] }),
+  plan: Annotation<TripPlan | null>({ value: (x, y) => y, default: () => null })
+});
 
 function createPlannerAgent() {
   if (!config.openaiApiKey) {
     return async (state: any) => ({ plan: await fallbackPlan(state.request) });
   }
-  const base = new ChatOpenAI({ apiKey: config.openaiApiKey, model: config.openaiModel, temperature: 0.2, timeout: 30000, maxTokens: 1000 });
-  const agent = (createAgent as any)({
-    llm: base,
+  
+  const base = new ChatDeepSeek({
+    apiKey: config.openaiApiKey,
+    model: config.openaiModel,
+    temperature: 0.2,
+    timeout: 60000,
+    maxTokens: 1000,
+  });
+  const agent = createAgent({
+    model: base,
     tools: [],
     prompt: PLANNER_PROMPT,
-    responseFormat: providerStrategy(TripPlanSchema)
-    // 如果后续需要通过工具强约束，可改为：responseFormat: toolStrategy(TripPlanSchema)
+    responseFormat: toolStrategy(TripPlanSchema),
   });
   return async (state: any) => {
     const input = {
@@ -154,18 +231,49 @@ function createPlannerAgent() {
       weather_info: state.weather,
       hotels: state.hotels
     };
-    try {
-      const result = await agent.invoke({ messages: [{ role: "user", content: JSON.stringify(input) }] } as any);
-      const data = (result as any)?.structuredResponse as TripPlan;
-      return { plan: ensureBudget(data) };
-    } catch {
-      return { plan: await fallbackPlan(state.request) };
+    const maxAttempts = 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const result = await agent.invoke({ messages: [{ role: "user", content: JSON.stringify(input) }] } as any);
+        console.log(styleText(["green","bold"], 'createPlannerAgent invoke result'), result.structuredResponse);
+        
+        writeLocalLog('createPlannerAgent invoke result', result);
+        let data = tryExtractPlan(result);
+        if (!data && Array.isArray(result)) {
+          const last = result[result.length - 1];
+          const content = last?.content;
+          const text = Array.isArray(content) ? content.map((p: any) => (typeof p === "string" ? p : p?.text || "")).join("") : (typeof content === "string" ? content : "");
+          if (text) data = extractJsonFromText(text) as TripPlan | null;
+        }
+        if (data) return { plan: ensureBudget(data) };
+        // 直接调用模型，解析文本
+        const direct = await base.invoke([{ role: "user", content: `${PLANNER_PROMPT}\n${JSON.stringify(input)}` }] as any);
+        writeLocalLog('createPlannerAgent direct invoke result', direct);
+        let directText = (direct as any)?.content || "";
+        if (Array.isArray(direct)) {
+          const last = direct[direct.length - 1];
+          const content = last?.content;
+          directText = Array.isArray(content) ? content.map((p: any) => (typeof p === "string" ? p : p?.text || "")).join("") : (typeof content === "string" ? content : "");
+        }
+        const parsed = typeof directText === "string" ? extractJsonFromText(directText) : null;
+        if (parsed) return { plan: ensureBudget(parsed as TripPlan) };
+        throw new Error("no structured response");
+      } catch (err: any) {
+        console.error(styleText(["red","bold"], `createPlannerAgent invoke error [attempt ${attempt}]`), err?.message || err);
+        writeLocalLog('createPlannerAgent invoke error', err?.message || String(err));
+        if (attempt === maxAttempts) {
+          return { plan: await fallbackPlan(state.request) };
+        }
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
     }
+    return { plan: await fallbackPlan(state.request) };
   };
 }
 
 // 节点函数实现
 async function nodeAttractions(state: State) {
+  
   const pref = (state.request.preferences && state.request.preferences[0]) || "";
   const ft = state.request.free_text_input || "";
   const keywordMap: Record<string, string> = {
@@ -183,7 +291,7 @@ async function nodeAttractions(state: State) {
   try {
     pois = await textSearch(keywords, state.request.city, true);
   } catch (err: any) {
-    console.log('nodeAttractions error', err?.message || err);
+    console.error(styleText(["red","bold"], "nodeAttractions error"), err?.message || err);
   }
 
   const attractions: Attraction[] = pois.slice(0, 6).map((p) => ({
@@ -206,19 +314,19 @@ async function nodeWeather(state: State) {
   let weather: WeatherInfo[] = [];
   try {
     weather = await weatherApi(state.request.city);
-  } catch {}
+  } catch (err: any) {
+    console.error(styleText(["red","bold"], "nodeWeather error"), err?.message || err);
+  }
   return { ...state, weather };
 }
 
 async function nodeHotels(state: State) {
-  console.log('nodeHotels city', state.request.city);
   let pois: Awaited<ReturnType<typeof textSearch>> = [];
   try {
     pois = await textSearch("酒店", state.request.city, true);
   } catch (err: any) {
-    console.log('nodeHotels error', err?.message || err);
+    console.error(styleText(["red","bold"], "nodeHotels error"), err?.message || err);
   }
-  console.log('nodeHotels pois', Array.isArray(pois) ? pois.length : 0);
   const hotels: Hotel[] = pois.slice(0, 5).map((p) => ({
     name: (p.name || "").trim(),
     address: p.address,
@@ -241,37 +349,43 @@ async function nodePlanner(state: State) {
     const agent = createPlannerAgent();
     const result = await agent(state as any);
     return { ...state, plan: result.plan };
-  } catch {
+  } catch (err: any) {
+    console.error(styleText(["red","bold"], "nodePlanner error"), err?.message || err);
     return { ...state, plan: await fallbackPlan(state.request) };
   }
 }
 
+const builder = new StateGraph(StateSchema)
+  .addNode("attractions_node", nodeAttractions as any)
+  .addNode("weather_node", nodeWeather as any)
+  .addNode("hotels_node", nodeHotels as any)
+  .addNode("planner_node", createPlannerAgent() as any)
+  .addEdge(START, "attractions_node")
+  .addEdge("attractions_node", "weather_node")
+  .addEdge("weather_node", "hotels_node")
+  .addEdge("hotels_node", "planner_node")
+  .addEdge("planner_node", END)
+
+
+// 导出供 langgraph dev / langgraph.config.mts 使用
+export const tripPlannerApp = builder.compile();
+
 export async function planTrip(request: TripRequest): Promise<TripPlan> {
   try {
-    const StateSchema = Annotation.Root({
-      request: Annotation<TripRequest>({ value: (x, y) => y }),
-      attractions: Annotation<Attraction[]>({ value: (x, y) => y, default: () => [] }),
-      weather: Annotation<WeatherInfo[]>({ value: (x, y) => y, default: () => [] }),
-      hotels: Annotation<Hotel[]>({ value: (x, y) => y, default: () => [] }),
-      plan: Annotation<TripPlan | null>({ value: (x, y) => y, default: () => null })
-    });
-
-    const builder = new StateGraph(StateSchema)
-      .addNode("attractions_node", nodeAttractions as any)
-      .addNode("weather_node", nodeWeather as any)
-      .addNode("hotels_node", nodeHotels as any)
-      .addNode("planner_node", createPlannerAgent() as any)
-      .addEdge(START, "attractions_node")
-      .addEdge("attractions_node", "weather_node")
-      .addEdge("weather_node", "hotels_node")
-      .addEdge("hotels_node", "planner_node")
-      .addEdge("planner_node", END);
-
-    const app = builder.compile();
-    const finalState = await app.invoke({ request } as any);
+    
+    const finalState = await tripPlannerApp.invoke(
+      { request } as any,
+      {
+        // 这些信息会在 LangSmith 的 run 详情里显示，方便排查每个 node 的输入输出
+        configurable: {
+          runName: "planTrip",
+        },
+        tags: ["planTrip", "trip-planner", "langgraph"],
+      } as any
+    );
     return finalState.plan || (await fallbackPlan(request));
   } catch (error: any) {
-    console.error('planTrip error', error?.message || error);
+    console.error(styleText(["red","bold"], "planTrip error"), error?.message || error);
     return fallbackPlan(request);
   }
 }

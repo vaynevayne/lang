@@ -1,0 +1,5 @@
+{
+  "graphs": {
+    "tripPlanner": "src/lib/agents/graph.ts:tripPlannerApp"
+  }
+}

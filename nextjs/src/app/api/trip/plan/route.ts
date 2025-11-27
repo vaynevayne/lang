@@ -17,7 +17,6 @@ function getCorsHeaders(req: NextRequest) {
 export const runtime = "nodejs"
 
 export async function POST(req: NextRequest) {
-  console.log('++++');
   
   try {
     const body = await req.json()
